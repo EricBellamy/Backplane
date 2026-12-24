@@ -642,6 +642,7 @@ fn account_select(f: &Fold, at: u64, id: &Value, p: &Value, cx: &Ctx, by: &str) 
     let raw = f.setting(&key).to_string();
     if by == "person" && s(p, "expected", "") != raw { return refuse("The thread or account selection changed. Reopen the account menu and try again.") }
     if !profile.is_empty() && !ac::ready(&prof, &provider, epoch) { return refuse(ac::unavailable(&prof, epoch)) }
+    if profile.is_empty() && f.setting(&ac::cli_key(&provider)) == "off" { return refuse(&ac::cli_refusal(&provider)) }
     let chooser = matches!(by, "agent" | "bot");
     let chosen_key = ac::chosen_key(&th, &provider);
     if chooser && !p.get("asked").and_then(Value::as_bool).unwrap_or(false) { if let Some(name) = ac::pinned_to(f.setting(&chosen_key), &inventory, &profile, epoch) { return refuse(&ac::pin_refusal(&name)) } }

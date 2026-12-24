@@ -155,7 +155,7 @@ pub fn menu_rows(snap: &Value, now: u64) -> Vec<MenuRow> {
     let repair = twin.filter(|t| !on && t["state"] == "connected");
     let profile = repair.map(|t| string(t, "id")).unwrap_or_default();
     let epoch = repair.and_then(|t| t["epoch"].as_u64()).unwrap_or(0);
-    let usable = repair.is_some() || snap["default_login"][provider]["state"] != "signed-out";
+    let usable = (repair.is_some() || snap["default_login"][provider]["state"] != "signed-out") && snap["cliOff"][provider] != true;
     let mut rows = vec![MenuRow { key: None, label, detail, left, out, on, usable, profile, epoch }];
     for p in profiles(snap).iter().filter(|p| p["provider"] == provider && p["sameAsDefault"] != true) {
         let (id, ok) = (string(p, "id"), p["state"] == "connected");
@@ -206,24 +206,25 @@ pub fn set_up(provider: &str, snap: &Value) -> bool {
 pub fn entry_set_up(e: &Value, snap: &Value) -> bool {
     e["logins"].as_array().into_iter().flatten().any(|l| set_up(l["provider"].as_str().unwrap_or(""), snap) || l["state"] == "connected" || l["bars"].as_array().map_or(false, |b| !b.is_empty()))
 }
-/// Whether an entry holds the default login (the default provider's CLI login, or its own login when it has no accounts).
-fn holds_default(e: &Value, snap: &Value) -> bool {
-    let dp = default_provider(snap);
-    e["logins"].as_array().into_iter().flatten().any(|l| l["provider"] == dp && matches!(l["kind"].as_str(), Some("cli" | "provider")))
-}
-/// Settings › Accounts' cards in order: (above the fold, under "Not set up"). The default login comes first and always has a card: when the hub left it out
-/// (its usage was not read and its CLI did not say who), one is made that says "usage not read".
+/// Whether an entry holds a provider's CLI login (or its own login when it has no accounts).
+fn holds_cli(e: &Value, pv: &str) -> bool { e["logins"].as_array().into_iter().flatten().any(|l| l["provider"] == pv && matches!(l["kind"].as_str(), Some("cli" | "provider"))) }
+fn holds_default(e: &Value, snap: &Value) -> bool { holds_cli(e, default_provider(snap)) }
+/// Settings › Accounts' cards in order: (above the fold, under "Not set up"). Every set-up agent's CLI login has a card, the default login's first, so each can be
+/// turned off here (host settings/accounts.rs `cli_key`): when the hub left one out (its usage was not read and its CLI did not say who), one is made that says "usage not read".
 pub fn arrange(snap: &Value, people: &[Value]) -> (Vec<Value>, Vec<Value>) {
     let (mut up, quiet): (Vec<Value>, Vec<Value>) = people.iter().cloned().partition(|e| entry_set_up(e, snap) || holds_default(e, snap));
     let dp = default_provider(snap);
-    if !up.iter().any(|e| holds_default(e, snap)) && matches!(dp, "claude" | "codex") {
-        /* i18n-ok: product names */ let name = if dp == "codex" { "Codex" } else { "Claude" };
-        let hold = if dp == "claude" { snap["holds"][""]["text"].as_str().unwrap_or("").to_string() } else { String::new() };
-        let default = saved_default(snap, dp)["id"].as_str().map_or(true, str::is_empty);
-        /* i18n-ok: joins catalog words */ let title = format!("{name} {}", trs("CLI login"));
-        up.insert(0, json!({"key": format!("cli:{dp}"), "title": title, "logins": [{"provider": dp, "title": name, "kind": "cli", "profile": "", "epoch": 0, "plan": "", "state": "unchecked",
-            "line": trs("Usage unavailable"), "tone": "dim", "hold": hold, "out": !hold.is_empty(), "default": default, "bars": [], "note": "", "also": [], "label": ""}]}));
-    } else if let Some(i) = up.iter().position(|e| holds_default(e, snap)) { let e = up.remove(i); up.insert(0, e); }
+    for pv in ["claude", "codex"].into_iter().filter(|p| *p != dp && set_up(p, snap)).chain([dp]) {
+        let e = match up.iter().position(|e| holds_cli(e, pv)) { Some(i) => up.remove(i), None if matches!(pv, "claude" | "codex") => {
+            /* i18n-ok: product names */ let name = if pv == "codex" { "Codex" } else { "Claude" };
+            let hold = if pv == "claude" { snap["holds"][""]["text"].as_str().unwrap_or("").to_string() } else { String::new() };
+            let default = saved_default(snap, pv)["id"].as_str().map_or(true, str::is_empty);
+            /* i18n-ok: joins catalog words */ let title = format!("{name} {}", trs("CLI login"));
+            json!({"key": format!("cli:{pv}"), "title": title, "logins": [{"provider": pv, "title": name, "kind": "cli", "profile": "", "epoch": 0, "plan": "", "state": "unchecked",
+                "line": trs("Usage unavailable"), "tone": "dim", "hold": hold, "out": !hold.is_empty(), "default": default, "bars": [], "note": "", "also": [], "label": ""}]})
+        } None => continue };
+        up.insert(0, e);
+    }
     (up, quiet)
 }
 /// A folded card's note: "Not set up." and what was seen of it here, never the raw failure of a usage read ("Agy /quota failed: exit 1").
@@ -659,7 +660,8 @@ fn person(cx: &mut Context<Backplane>, light: bool, st: &Accounts, e: &Value, i:
         if kind == "cli" && !string(e, "title").contains("CLI login") { what.push(trs("CLI login")) }
         let label = string(l, "label"); if !label.is_empty() && !label.eq_ignore_ascii_case(&string(e, "title")) { what.push(label) }
         let out = l["out"] == true;
-        let (word, tok) = if out { (trs(&string(l, "hold")), "warn") } else { (trs(&string(l, "line")), bar_color(l["tone"].as_str().unwrap_or(""))) };
+        let off = kind == "cli" && st.snap["cliOff"][pv.as_str()] == true;
+        let (word, tok) = if off { (trs("Disabled"), "faint") } else if out { (trs(&string(l, "hold")), "warn") } else { (trs(&string(l, "line")), bar_color(l["tone"].as_str().unwrap_or(""))) };
         let head = if narrow { div().flex().flex_col().items_start() } else { div().flex().flex_wrap().items_center() }.gap_x_3().gap_y_2()
             // what it is grows over the line's rest; its state goes under it where both do not fit
             .child(div().flex().flex_wrap().items_center().gap_x_2().gap_y_1().flex_grow().min_w_0().max_w_full().child(super::picker::logo(&pv))
@@ -676,12 +678,16 @@ fn person(cx: &mut Context<Backplane>, light: bool, st: &Accounts, e: &Value, i:
         if !also.is_empty() { col = col.child(super::settings::words(cx, light, div().text_size(crate::scale::tpx(11.)).text_color(c("faint")), format!("{} {}: {}", trs("Also added as"), also.join(", "), trs("the same account, counted once")))); }
         if let Some(p) = profiles(&st.snap).into_iter().find(|p| string(p, "id") == pid && !pid.is_empty()) {
             for el in controls(cx, light, st, &p, i * 10 + j, l["default"] == true) { col = col.child(el); }
-        } else if kind == "cli" && l["default"] != true && l["state"] == "connected" {
+        } else if kind == "cli" && l["default"] != true {
             // (a provider without accounts, `kind: provider`, has nothing to choose: its one login is what its threads run on)
-            // the CLI's own login with no added account of it: only made the default here
-            let prov = pv.clone();
-            col = col.child(div().flex().child(button(cx, light, format!("acct-cli-default-{pv}"), &trs("Use for new threads"), false, false, move |this, _| {
+            // the CLI's own login with no added account of it: made the default here, or turned off when another account is (host settings/accounts.rs `cli_key`)
+            let (prov, prov2) = (pv.clone(), pv.clone());
+            let mut row = div().flex().gap_2();
+            if !off && l["state"] == "connected" { row = row.child(button(cx, light, format!("acct-cli-default-{pv}"), &trs("Use for new threads"), false, false, move |this, _| {
                 /* i18n-ok: drawn through tr */ if this.tx.try_send(Command::Rpc("accounts.default".into(), Secret(json!({"provider": prov, "profile": "", "epoch": 0})), "acct-default")).is_err() { this.screens.acct.notice = "The hub is not reachable. Try again.".into(); }
+            })) }
+            col = col.child(row.child(button(cx, light, format!("acct-cli-off-{pv}"), &trs(if off { "Turn on" } else { "Turn off" }), false, false, move |this, _| {
+                /* i18n-ok: drawn through tr */ if this.tx.try_send(Command::Rpc("accounts.cli".into(), Secret(json!({"provider": prov2, "off": !off})), "acct-default")).is_err() { this.screens.acct.notice = "The hub is not reachable. Try again.".into(); }
             })));
         }
         card = card.child(col);

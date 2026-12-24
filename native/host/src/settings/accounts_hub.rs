@@ -505,15 +505,15 @@ impl RpcHandler for AccountsRpc {
                     thread_keys = Some((provider, String::new(), String::new()));
                 }
             }
-            let mut exact: Vec<&str> = Vec::with_capacity(3 + exact_owned.len());
-            exact.push("account.default.claude");
-            exact.push("account.default.codex");
+            let mut exact: Vec<&str> = Vec::with_capacity(5 + exact_owned.len());
+            exact.extend(["account.default.claude", "account.default.codex", "account.cli.claude", "account.cli.codex"]);
             exact.push("tz.machine");
             exact.extend(exact_owned.iter().map(String::as_str));
             let settings = hub.settings_batch(&["account.limit."], &exact).await;
             let get = |k: &str| settings.get(k).map(String::as_str).unwrap_or("");
             // a client that names a thread is also told what the thread is bound to (the account chip and its menu need the binding to send `accounts.select` with `expected`)
             snap["defaults"] = json!({"claude": get("account.default.claude"), "codex": get("account.default.codex")});
+            snap["cliOff"] = json!({"claude": get("account.cli.claude") == "off", "codex": get("account.cli.codex") == "off"});
             if let (Some(th), Some((provider, bk, ck))) = (th_opt, thread_keys) {
                 let raw = if bk.is_empty() { "" } else { get(&bk) };
                 let chosen = if ck.is_empty() { "" } else { get(&ck) };
@@ -600,7 +600,8 @@ pub fn start_cli(hub: &Arc<Hub>, agents: Option<Arc<Agents>>, cli: crate::agents
                     let state_changed = !last_states.is_empty() && cur_states != last_states;
                     last_states = cur_states;
                     // a gateway account's models are ones that provider's threads may run (settings/models.rs `accepts`): told to every client, and every view drawn again
-                    if super::models::set_accepts_map(gateway_models_by_provider(&snap)) {
+                    let off = super::models::set_cli_off("claude", accounts::cli_off(&h, "claude").await) | super::models::set_cli_off("codex", accounts::cli_off(&h, "codex").await);
+                    if super::models::set_accepts_map(gateway_models_by_provider(&snap)) | off {
                         let live_info = super::models::info();
                         h.push_all(&json!({"t":"info","info":{"models":&live_info,"models.all":super::models::all()}}));
                         crate::net::peerws::announce_models(&h.cfg.home, &live_info);

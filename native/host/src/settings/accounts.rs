@@ -11,6 +11,11 @@ use std::sync::Arc;
 
 pub fn supported(provider: &str) -> bool { provider == "claude" || provider == "codex" }
 pub fn binding_key(thread: &str, provider: &str) -> String { format!("account.thread.{thread}.{provider}") }
+/// `"off"`: the CLI's own login of a provider is turned off (Settings › Accounts, its card), for a person who runs only on gateways. Nothing runs on it: a thread
+/// with no account is refused, a failover never goes to it, and a one-shot goes on the account for new threads instead (agents/textgen.rs `shot_r`).
+pub fn cli_key(provider: &str) -> String { format!("account.cli.{provider}") }
+pub async fn cli_off(hub: &Hub, provider: &str) -> bool { hub.setting(&cli_key(provider)).await.as_deref() == Some("off") }
+pub fn cli_refusal(provider: &str) -> String { format!("{} CLI login is off in Settings › Accounts: choose an account for this thread", super::accounts_hub::provider_title(provider)) }
 /// Accounts.binding.show
 pub fn binding_show(id: &str, epoch: u64) -> String { json!({"id":id,"epoch":epoch}).to_string() }
 /// Tuple components have separate length prefixes; labels never enter a key (Accounts.part).
@@ -96,12 +101,21 @@ pub fn created(change: &Value, get: &dyn Fn(&str) -> String) -> Vec<Value> {
 pub struct AccountsDefault;
 pub const GATE: &str = "This thread uses a named account. Use updated Backplane web or desktop to continue; your draft is preserved.";
 impl RpcHandler for AccountsDefault {
-    fn methods(&self) -> &'static [&'static str] { &["accounts.default"] }
-    fn call<'a>(&'a self, hub: &'a Arc<Hub>, who: &'a Caller, id: &'a Value, _m: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
+    fn methods(&self) -> &'static [&'static str] { &["accounts.default", "accounts.cli"] }
+    fn call<'a>(&'a self, hub: &'a Arc<Hub>, who: &'a Caller, id: &'a Value, m: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             if !super::accounts_hub::is_granted(who) { return vec![json!({"t":"reply","id":id,"ok":false,"error":GATE})] }
+            if m == "accounts.cli" { return vec![set_cli(hub, id, p).await] }
             vec![make_default(hub, id, p).await]
         })
+    }
+}
+/// `accounts.cli` {provider, off}: turn the provider's CLI login off, or back on (`cli_key`).
+async fn set_cli(hub: &Arc<Hub>, id: &Value, p: &Value) -> Value {
+    let provider = p["provider"].as_str().unwrap_or("");
+    if !supported(provider) { return json!({"t":"reply","id":id,"ok":false,"error":"Unknown provider"}) }
+    match hub.commit(&json!({"$":"SettingSet","key":cli_key(provider),"value":if p["off"] == true { "off" } else { "" },"at":now_ms() / 1000})).await {
+        Ok(_) => { if super::models::set_cli_off(provider, p["off"] == true) { hub.push_all(&json!({"t":"info","info":{"models":super::models::info(),"models.all":super::models::all()}})) } json!({"t":"reply","id":id,"ok":true}) } Err(e) => json!({"t":"reply","id":id,"ok":false,"error":format!("{e:#}")}),
     }
 }
 /// AccountsRpc.default.step: make a connected profile (or the CLI's own login) the default for new threads.
@@ -140,6 +154,14 @@ mod tests {
         let hub = Hub::start(Cfg { home: home.to_path_buf(), version: "0.1.0-dev".into(), commit: "c".into(), listen: "x".into(), os: "linux".into(), arch: "x64".into() }, Arc::new(Canned { reply: json!({}) })).await.unwrap();
         let r = AccountsDefault.call(&hub, &Caller { gen: "1".into(), client: 1 }, &json!(2), "accounts.default", &json!({"provider":"claude","profile":"","epoch":0})).await.remove(0);
         assert_eq!(r["error"], GATE); assert_eq!(hub.setting("account.default.claude").await, None);
+    }
+    #[tokio::test(flavor = "multi_thread")] async fn a_cli_login_is_turned_off_per_provider_and_back_on() {
+        let home = crate::plat::tmp::dir("acctcli");
+        let hub = Hub::start(Cfg { home: home.to_path_buf(), version: "0.1.0-dev".into(), commit: "c".into(), listen: "x".into(), os: "linux".into(), arch: "x64".into() }, Arc::new(Canned { reply: json!({}) })).await.unwrap();
+        assert!(!cli_off(&hub, "codex").await);
+        assert_eq!(set_cli(&hub, &json!(1), &json!({"provider":"codex","off":true})).await["ok"], true); assert!(cli_off(&hub, "codex").await && !cli_off(&hub, "claude").await);
+        set_cli(&hub, &json!(2), &json!({"provider":"codex","off":false})).await; assert!(!cli_off(&hub, "codex").await);
+        assert_eq!(set_cli(&hub, &json!(3), &json!({"provider":"grok","off":true})).await["ok"], false);
     }
     #[tokio::test(flavor = "multi_thread")] async fn only_a_connected_profile_or_the_legacy_login_becomes_the_default() {
         let home = crate::plat::tmp::dir("acct");

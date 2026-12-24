@@ -18,13 +18,16 @@ static LIVE: RwLock<Option<(String, String, String, Arc<Value>, Arc<Value>)>> = 
 /// them as `accepts: {claude: [...], codex: [...]}` (omitting empty providers) only when there are some, so every sanitizer (`model_compatible`) keeps a gateway thread's model;
 /// the picker never lists them from there (a thread on the gateway gets its account's catalog, present/keys.rs `info_for_thread`).
 static ACCEPTS: RwLock<BTreeMap<String, Vec<String>>> = RwLock::new(BTreeMap::new());
+/// The providers whose CLI login is off (settings/accounts.rs `cli_key`): their models are their gateways' (`accepts`), not the CLI's own list (`cli_off_models`).
+static CLI_OFF: RwLock<Vec<String>> = RwLock::new(Vec::new());
 /// Monotonic generation bumped whenever `LIVE` or `ACCEPTS` changes, so caches of `Hub::info()` invalidate immediately.
 static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn generation() -> u64 { GEN.load(std::sync::atomic::Ordering::Relaxed) }
 fn served(raw: &str) -> (String, String, String, Arc<Value>, Arc<Value>) {
-    let accepts = ACCEPTS.read().map(|a| a.clone()).unwrap_or_default();
+    let (accepts, off) = (ACCEPTS.read().map(|a| a.clone()).unwrap_or_default(), CLI_OFF.read().map(|o| o.clone()).unwrap_or_default());
     let mut parsed = serde_json::from_str::<Value>(raw).unwrap_or(Value::Null);
-    let text = if accepts.is_empty() || !parsed.is_object() { raw.to_string() } else { parsed["accepts"] = json!(accepts); parsed.to_string() };
+    if parsed.is_object() { if !accepts.is_empty() { parsed["accepts"] = json!(accepts) } cli_off_models(&mut parsed, &off) }
+    let text = if (accepts.is_empty() && off.is_empty()) || !parsed.is_object() { raw.to_string() } else { parsed.to_string() };
     let all_val = all_value_of(&parsed);
     let all = all_val.to_string();
     (raw.to_string(), text, all, Arc::new(parsed), Arc::new(all_val))
@@ -34,11 +37,21 @@ pub fn set_accepts_map(mut map: BTreeMap<String, Vec<String>>) -> bool {
     for ids in map.values_mut() { ids.sort(); ids.dedup(); }
     map.retain(|k, ids| !k.is_empty() && !ids.is_empty());
     { let mut a = ACCEPTS.write().unwrap_or_else(|e| e.into_inner()); if *a == map { return false } *a = map; }
+    reserve(); true
+}
+/// An agent whose CLI login is off runs only on its gateways: its models, in the picker, Settings and `&`, are theirs.
+fn cli_off_models(m: &mut Value, off: &[String]) { for p in off { let g = m["accepts"][p.as_str()].clone(); if g.is_array() { m[p.as_str()] = g } } }
+pub fn cli_off_now(provider: &str) -> bool { CLI_OFF.read().map_or(false, |o| o.iter().any(|p| p == provider)) }
+/// A provider's CLI login turned off or back on (`CLI_OFF`); answers whether that changed.
+pub fn set_cli_off(provider: &str, off: bool) -> bool {
+    { let mut o = CLI_OFF.write().unwrap_or_else(|e| e.into_inner()); if o.iter().any(|p| p == provider) == off { return false } if off { o.push(provider.into()) } else { o.retain(|p| p != provider) } }
+    reserve(); true
+}
+fn reserve() {
     let mut g = LIVE.write().unwrap_or_else(|e| e.into_inner());
     let raw = g.as_ref().map(|x| x.0.clone()).unwrap_or_else(builtin);
     *g = Some(served(&raw));
     GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    true
 }
 /// The gateway accounts' models become the ones Claude threads may run beyond the detected list (`ACCEPTS`); answers whether that changed.
 pub fn set_accepts(ids: Vec<String>) -> bool {
@@ -196,6 +209,11 @@ pub fn favorite_rows(info: &Value, raw_favs: &str, cur_provider: &str, cur_model
 mod picker_tests {
     use crate::present::keys::{picker_with, picker_agents};
     use serde_json::{json, Value};
+    #[test] fn an_agent_whose_cli_login_is_off_has_its_gateways_models_alone() {
+        let mut m = json!({"claude":["opus"],"codex":["gpt-6-astra"],"accepts":{"codex":["gpt-6.3-astra"]}});
+        super::cli_off_models(&mut m, &[]); assert_eq!(m["codex"], json!(["gpt-6-astra"]), "on: the CLI's own, as before");
+        super::cli_off_models(&mut m, &["codex".into(), "claude".into()]); assert_eq!((m["codex"].clone(), m["claude"].clone()), (json!(["gpt-6.3-astra"]), json!(["opus"])), "off: its gateways', none kept as it was");
+    }
     /// 0.16.0 (the person, Ubuntu): only Codex installed and connected; the picker had Claude ticked and Codex "not installed". Detected as it is: Codex
     /// installed with its models, Claude not installed (its built-in aliases do not make it installed), and a new thread's agent is Codex.
     #[test] fn only_codex_installed_shows_codex_with_its_models_and_selects_it() {

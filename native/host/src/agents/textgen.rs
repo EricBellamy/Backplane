@@ -145,6 +145,13 @@ impl Agents {
     /// `shot`, with why it gave nothing: the CLI's own error result ("You've hit your weekly limit · resets 3am"), a timeout, or no answer.
     pub async fn shot_r(&self, provider: &str, model: &str, system: &str, input: &str, via: &Launch) -> Result<String, String> {
         if provider != "claude" && provider != "codex" { return Err(format!("{provider} one-shots are not wired")) }
+        // the CLI's own login turned off (settings/accounts.rs `cli_key`): what was meant for it goes on the account for new threads, a gateway too
+        let stand_in; let via = if via.program.is_none() && crate::settings::accounts::cli_off(&self.hub, provider).await {
+            let d: Value = serde_json::from_str(&self.hub.setting(&format!("account.default.{provider}")).await.unwrap_or_default()).unwrap_or(Value::Null);
+            let id = d["id"].as_str().filter(|i| !i.is_empty()).ok_or_else(|| crate::settings::accounts::cli_refusal(provider))?;
+            let pl = self.accounts.get().cloned().ok_or("no accounts")?.launch_plan(id, &d["epoch"].as_u64().unwrap_or(0).to_string(), provider).await?;
+            stand_in = Launch { program: Some(pl.program), args: pl.args, env: pl.env }; &stand_in
+        } else { via };
         let prog = match &via.program { Some(p) => p.clone(), None => self.cli.resolve(provider)? };
         let mut a = via.args.clone(); a.extend(args(provider, model, system));
         let mut keep = vec![];

@@ -1865,6 +1865,7 @@ impl Actor {
         let t_start = Instant::now();
         let (now, th) = (now_s(), self.th.clone());
         if crate::copy::turn_gated(self.pressed) || self.ag.stopped.load(Relaxed) || !self.ag.hub.cfg.home.exists() { return } // Copy.turns: only a person's turn starts an agent on a copy
+        if self.cli_refused(&t.provider, now).await { return }
         self.codex = t.provider != "claude"; self.prov = t.provider.clone();
         self.cx.running = true; self.ag.stats.turns.fetch_add(1, Relaxed);
         let (root, effort, think, session_w, project2, bot2, want_speed) = {
@@ -2227,6 +2228,7 @@ impl Actor {
     async fn claude_send(&mut self, t: &world::T, cwd: &str, msg: &str, text: &str, agent_text: &str, now: u64) {
         self.thinking = ThinkingRun::default();
         if crate::copy::turn_gated(self.pressed) { return } // Copy.turns: nothing but a person's turn writes to an agent on a copy
+        if self.cli_refused("claude", now).await { return }
         let th = self.th.clone(); let (cwd, msg, text, mut agent_text) = (cwd.to_string(), msg.to_string(), text.to_string(), agent_text.to_string());
         // the thread's MCP servers are part of the key: a list changed in Settings > MCP (or by an agent) starts Claude again at its next turn, on the same session
         // the speed dial too: a thread turned to Fast starts Claude again at its next turn with fast mode in its settings, on the same session
@@ -2364,6 +2366,14 @@ impl Actor {
         let c = self.person_child()?; std::env::split_paths(&c.path).map(|d| d.join(cli)).find(|p| p.is_file()).ok_or_else(|| format!("{cli} is not installed for the person (looked in their PATH and the usual install directories under {})", c.home.display()))
     }
 
+    /// A turn of a thread with no account, on a provider whose CLI login is off (settings/accounts.rs `cli_key`): refused before a process, running or new, takes it.
+    async fn cli_refused(&mut self, provider: &str, now: u64) -> bool {
+        use crate::settings::accounts as a;
+        if self.person || !a::supported(provider) { return false }
+        let raw = self.ag.hub.setting(&a::binding_key(&self.th, provider)).await.unwrap_or_default();
+        if serde_json::from_str::<Value>(&raw).map_or(false, |b| b["id"].as_str().map_or(false, |i| !i.is_empty())) || !a::cli_off(&self.ag.hub, provider).await { return false }
+        self.fail(a::cli_refusal(provider), "spawn", &format!("spawn-{now}")).await; true
+    }
     /// One line on the thread about its account (kind `account-start`: not progress, so a restart's carry-on still never repeats itself, world.rs `carry_text_last`).
     async fn account_note(&mut self, tone: &str, text: String) {
         let (now, th) = (now_s(), self.th.clone());
@@ -2413,7 +2423,7 @@ impl Actor {
                 return Ok((Some((plan, ah::Busy::for_thread(mgr, &oid, &self.th), oid)), session))
             }
         }
-        if !mgr.default_login(provider).await { return Err(e) }
+        if crate::settings::accounts::cli_off(&hub, provider).await || !mgr.default_login(provider).await { return Err(e) }
         let session = session_for("");
         let _ = hub.commit_many(&[set(fb_key, json!({"id":"","from":id,"session":own_session}).to_string(), now_s())]).await;
         if session.is_some() { self.account_note("info", format!("Started on this computer's own {} login: {n} cannot start a turn now ({e})", ah::provider_title(provider))).await; }

@@ -1746,7 +1746,7 @@ impl Accounts {
             } else { false }
         };
         let say = |provider: &str, v: Value| { let mut g = self.inner.lock().unwrap(); if g.default_login.get(provider) != Some(&v) { g.default_login.insert(provider.into(), v); g.revision += 1; } };
-        if claim("default-claude") {
+        if !super::models::cli_off_now("claude") && claim("default-claude") {
             if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
                 say("claude", json!({"state":"unknown","reason":"ANTHROPIC_API_KEY is set: Claude Code uses that key, not a sign-in"}));
             } else if (self.resolve)("claude").is_ok() {
@@ -1775,7 +1775,7 @@ impl Accounts {
                 }
             }
         }
-        if claim("default-codex") {
+        if !super::models::cli_off_now("codex") && claim("default-codex") {
             let Ok(prog) = (self.resolve)("codex") else { return };
             let read = async {
                 let mut rpc = Rpc::open(&prog, &self.environment(None).unwrap_or_default(), false).await.map_err(|_| ())?;
