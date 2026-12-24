@@ -56,14 +56,14 @@ fn curl_at(url: &'static str) -> Get {
         answer(&buf)
     }))
 }
-/// A gateway account's models list (accounts_io.rs `GATEWAY`): its base URL and API key in, (HTTP status, body) out. Read-only (`GET <base>/v1/models`, OpenRouter's
+/// A gateway account's models list (accounts_io.rs `GATEWAY`): its base URL, API key and provider in, (HTTP status, body) out. Read-only (`GET <base>/v1/models`, OpenRouter's
 /// and the Anthropic API's shape both): no model is called and no credit spent.
-pub type GatewayGet = Arc<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = Result<(u16, Value), String>> + Send>> + Send + Sync>;
+pub type GatewayGet = Arc<dyn Fn(String, String, String) -> Pin<Box<dyn Future<Output = Result<(u16, Value), String>> + Send>> + Send + Sync>;
 /// A models list this large is cut off (OpenRouter's whole catalog is well under it).
 const GATEWAY_MAX: usize = 4 << 20;
 /// The real gateway request, through curl (Kind::Net, so a copy of a hub never makes it). The key goes in on stdin as curl's config, never as an argument; http only
 /// to this machine (accounts_io.rs `gateway_url` keeps every other base on https).
-pub fn curl_gateway() -> GatewayGet { Arc::new(|base: String, key: String| Box::pin(curl_models_list(base, Some(key)))) }
+pub fn curl_gateway() -> GatewayGet { Arc::new(|base: String, key: String, provider: String| Box::pin(curl_models_list(base, Some(key), provider != "codex"))) }
 /// The models-list URL for a gateway base URL: appends `/models` when `base` already ends in `/v1`
 /// (OpenAI-compatible bases such as `https://openrouter.ai/api/v1` or `http://localhost:8317/v1`),
 /// and `/v1/models` otherwise (Anthropic-compatible bases such as `https://openrouter.ai/api`).
@@ -73,7 +73,7 @@ pub fn models_list_url(base: &str) -> String {
 }
 /// `GET <base>/v1/models` (or `<base>/models` when `base` already ends in `/v1`) through curl: (HTTP status, body). `key` None sends no key at all (OpenRouter's public list, which agents/prices.rs reads for its rates);
 /// Some sends it as a gateway account does, on stdin.
-pub async fn curl_models_list(base: String, key: Option<String>) -> Result<(u16, Value), String> {
+pub async fn curl_models_list(base: String, key: Option<String>, anthropic: bool) -> Result<(u16, Value), String> {
     const NO: &str = "curl could not be started to read the gateway's models.";
     let url = models_list_url(&base);
     let protos = if url.starts_with("https://") { "=https" } else { "=http,https" };
@@ -81,7 +81,7 @@ pub async fn curl_models_list(base: String, key: Option<String>) -> Result<(u16,
     c.args(["-sS", "--proto", protos, "--max-time", "15", "--max-filesize", &GATEWAY_MAX.to_string(), "-K", "-"]);
     c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
     let mut child = c.spawn().map_err(|_| NO.to_string())?;
-    let cfg = models_list_cfg(&url, key.as_deref());
+    let cfg = models_list_cfg(&url, key.as_deref(), anthropic);
     drop(key);
     { let mut stdin = child.stdin.take().ok_or(NO)?; stdin.write_all(cfg.as_bytes()).await.map_err(|_| "curl closed before the request.".to_string())?; }
     drop(cfg);
@@ -92,9 +92,11 @@ pub async fn curl_models_list(base: String, key: Option<String>) -> Result<(u16,
     if !matches!(read, Ok(Ok(()))) { return Err("The gateway did not list its models within 20 seconds.".into()) }
     answer(&buf).map_err(|_| "The gateway could not be reached.".to_string())
 }
-/// curl's config for a models list: the key's headers only when there is one.
-fn models_list_cfg(url: &str, key: Option<&str>) -> String {
-    let auth = match key { Some(k) => format!("header = \"Authorization: Bearer {k}\"\nheader = \"x-api-key: {k}\"\nheader = \"anthropic-version: 2023-06-01\"\n"), None => String::new() };
+/// curl's config for a models list: the key's headers only when there is one, Anthropic's only for a Claude gateway. A proxy serving both agents (CLIProxyAPI)
+/// answers `anthropic-version` with Claude-shaped names for its OpenAI models, which a Codex gateway cannot run.
+fn models_list_cfg(url: &str, key: Option<&str>, anthropic: bool) -> String {
+    let auth = match key { Some(k) if anthropic => format!("header = \"Authorization: Bearer {k}\"\nheader = \"x-api-key: {k}\"\nheader = \"anthropic-version: 2023-06-01\"\n"),
+        Some(k) => format!("header = \"Authorization: Bearer {k}\"\n"), None => String::new() };
     format!("url = \"{url}\"\n{auth}header = \"User-Agent: backplane-hub\"\nwrite-out = \"\\n%{{http_code}}\"\n")
 }
 /// What a gateway's refusal of its models list says (no key in it).
@@ -173,6 +175,11 @@ pub fn extra(body: &Value) -> Option<Value> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test] fn a_codex_gateway_asks_its_models_list_as_codex() {
+        let cx = models_list_cfg("http://localhost:8317/v1/models", Some("sk-KEY"), false);
+        assert!(cx.contains("Authorization: Bearer sk-KEY") && !cx.contains("x-api-key") && !cx.contains("anthropic-version"), "{cx}");
+        assert!(models_list_cfg("https://openrouter.ai/api/v1/models", Some("sk-KEY"), true).contains("anthropic-version: "), "a Claude gateway's keeps Anthropic's");
+    }
     /// The endpoint's answer for a Max account on Nov 8 2026, as recorded (no token in it; the codenamed keys it also sends were null and are kept so the reader is
     /// shown ignoring them).
     pub const RECORDED: &str = r#"{"five_hour":null,"seven_day":{"utilization":64.0,"resets_at":"2026-11-11T17:00:00.229000+00:00","limit_dollars":null,"used_dollars":null,"remaining_dollars":null,"locked_reason":null},

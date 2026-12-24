@@ -172,7 +172,7 @@ pub fn start(hub: Arc<crate::hub::Hub>) {
             let wait = p.fetched.max(p.tried).saturating_add(EVERY_S).saturating_sub(now).max(30);
             tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
             let now = crate::hub::now_ms() / 1000; p.tried = now;
-            match crate::settings::claude_usage::curl_models_list(SOURCE.into(), None).await {
+            match crate::settings::claude_usage::curl_models_list(SOURCE.into(), None, false).await {
                 Ok((200, body)) => { let rates = parse(&body); if rates.is_empty() { eprintln!("prices: OpenRouter's list had no prices") } else { eprintln!("prices: {} models from OpenRouter", rates.len()); p.rates = rates; p.fetched = now; set(p.clone()) } }
                 Ok((code, _)) => eprintln!("prices: OpenRouter answered {code}"),
                 Err(e) => eprintln!("prices: {e}"),

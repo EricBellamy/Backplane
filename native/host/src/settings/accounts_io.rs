@@ -853,7 +853,7 @@ impl Accounts {
     /// `gateway_catalog`. Err: the gateway refused the key, or neither answered.
     async fn gateway_models(&self, p: &Profile, key: &str) -> Result<(Vec<Value>, bool), String> {
         let get = self.gateway_get.lock().unwrap().clone();
-        let api = match get { Some(g) => Some(g(p.base_url.clone(), key.to_string()).await), None => None };
+        let api = match get { Some(g) => Some(g(p.base_url.clone(), key.to_string(), p.provider.clone()).await), None => None };
         if let Some(Ok((code @ (401 | 403), _))) = &api { return Err(super::claude_usage::gateway_refusal(*code)) }
         let cli = if p.provider == "claude" {
             self.claude_control(Some(p), "models").await.and_then(|r| r["models"].as_array().cloned()).unwrap_or_default()
@@ -2299,7 +2299,7 @@ for l in sys.stdin:
     }
     /// A gateway's models list as OpenRouter answers it: two models with tools, one without (left out), and the key and URL it was asked with.
     fn fake_gateway(code: u16, seen: Arc<Mutex<Vec<(String, String)>>>) -> super::super::claude_usage::GatewayGet {
-        Arc::new(move |url: String, key: String| { let seen = seen.clone(); Box::pin(async move {
+        Arc::new(move |url: String, key: String, _: String| { let seen = seen.clone(); Box::pin(async move {
             seen.lock().unwrap().push((url, key));
             Ok((code, json!({"data":[{"id":"openai/gpt-6","name":"OpenAI: GPT-6","supported_parameters":["tools","reasoning"]},{"id":"meta/no-tools","name":"No tools","supported_parameters":["temperature"]},{"id":"anthropic/claude-opus-5.5","name":"Anthropic: Claude Opus 5.5","supported_parameters":["tools"]}]})))
         }) })
