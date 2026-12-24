@@ -807,7 +807,8 @@ pub fn with_catalog(info: &Value, provider: &str, cat: &[Value]) -> Value {
     for c in rows {
         let id = c["id"].as_str().unwrap_or("");
         labels.insert(id.into(), json!(c["label"].as_str().filter(|l| !l.is_empty()).unwrap_or(id)));
-        if let Some(e) = c["efforts"].as_array() { efforts.insert(id.into(), json!(e)); }
+        // a Codex gateway's list says no levels (`[]`: not known, not none): the levels Codex reports stand (`model_efforts`)
+        if let Some(e) = c["efforts"].as_array().filter(|e| !e.is_empty() || provider != "codex") { efforts.insert(id.into(), json!(e)); }
     }
     if !out["about"][provider].is_object() { out["about"][provider] = json!({"cli":"","labels":{}}) }
     out["about"][provider]["labels"] = Value::Object(labels);
@@ -2137,6 +2138,12 @@ mod tests {
         check_parity(&st, "tbub", now + 80);
     }
 
+    #[test]
+    fn a_codex_gateway_model_with_no_listed_levels_keeps_codexs_own() {
+        let info = json!({"codex":["gpt-6-astra"],"about":{"codex":{"cli":"codex","efforts":{"default":["low","medium","high"]}}}});
+        let i = with_catalog(&info, "codex", &[json!({"id":"gpt-6.3-astra","label":"gpt-6.3-astra","efforts":[]})]);
+        assert_eq!(model_efforts(Some(&i), "codex", "gpt-6.3-astra"), model_efforts(Some(&info), "codex", ""), "Codex's levels, not none");
+    }
     #[test]
     fn with_catalog_overlays_named_account_versioned_labels_and_default() {
         let base = json!({
